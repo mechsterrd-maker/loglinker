@@ -2680,6 +2680,7 @@ const MORE_GROUPS = [
       { key:'cutting',       icon:'✂️', label:'Cutting Planner',      sub:'1D cutting optimisation for rods, tubes, bars · auto layout with kerf · waste %' },
       { key:'tooling',       icon:'🪛', label:'Tool & Insert Planner', mfg:true, sub:'CNC inserts & tools · auto reorder qty from tool life × monthly production' },
       { key:'attendance',    icon:'📅', label:'Attendance',           sub:'Daily P/A/HD/Leave per employee · monthly summary · payroll CSV' },
+      { key:'salary_calculator', icon:'🧮', label:'Salary Calculator',  sub:'Enter present, absent, OT & permission · get salary and payslip' },
       { key:'face_attendance', icon:'😀', label:'Face Attendance', mfg:true, sub:'Gate kiosk — recognises workers by face & punches IN/OUT (opt-in, in-browser)' },
       { key:'petty_cash',    icon:'💰', label:'Petty Cash',           sub:'Expenses · advances · recollection · who owes how much' },
       { key:'jobwork',       icon:'🏭', label:'Sub-Contracting',      sub:'Send / receive parts at job-work vendors · 180-day GST clock' },
@@ -2922,7 +2923,7 @@ function visibleMoreGroups(plant, myPerms) {
   // When NOT set (legacy plant = show everything), opt-in modules are still
   // hidden — they must be explicitly enabled per plant.
   if (Array.isArray(plant?.enabled_tabs) && plant.enabled_tabs.length > 0) {
-    const allow = new Set(['home', ...plant.enabled_tabs]);
+    const allow = new Set(['home', ...plant.enabled_tabs, 'salary_calculator']);   // salary has its own gate below
     groups = groups
       .map(g => ({ ...g, items: g.items.filter(it => allow.has(it.key)) }))
       .filter(g => g.items.length > 0);
@@ -2933,6 +2934,11 @@ function visibleMoreGroups(plant, myPerms) {
     groups = groups
       .map(g => ({ ...g, items: g.items.filter(it => !OPT_IN_TAB_KEYS.has(it.key) || extra.has(it.key)) }))
       .filter(g => g.items.length > 0);
+  }
+  // Salary Calculator: only plants switched on for it, and only owners or roles
+  // explicitly granted it (salary data — no legacy "show everything" fallback).
+  if (!canUseSalaryCalc(plant, null, myPerms)) {
+    groups = groups.map(g => ({ ...g, items: g.items.filter(it => it.key !== 'salary_calculator') })).filter(g => g.items.length > 0);
   }
   // HR-app build: keep only workforce modules on every menu surface.
   if (isHrApp()) {
@@ -5605,7 +5611,8 @@ function Shell({ user, plant, me, myPerms, tab, setTab, logout, reload, accessib
   // denial. Tabs outside the permission matrix (RBAC_MODULE_KEYS) are never
   // gated here. Owners / zero-perm users bypass via moduleAccessGuard.
   const accessGuard = moduleAccessGuard(myPerms);
-  const denied = accessGuard.enforce && RBAC_MODULE_KEYS.has(tab) && !accessGuard.canView(tab);
+  const denied = (accessGuard.enforce && RBAC_MODULE_KEYS.has(tab) && !accessGuard.canView(tab))
+    || (tab === 'salary_calculator' && !canUseSalaryCalc(plant, me, myPerms));
   // HR-app build: any tab outside the workforce set is redirected to the kiosk,
   // so a stray deep-link or Home shortcut can never escape the focused app.
   const hrLock = isHrApp() && !HR_APP_KEYS.has(tab);
@@ -5703,6 +5710,7 @@ function Shell({ user, plant, me, myPerms, tab, setTab, logout, reload, accessib
       <${Page} active=${pageTab === 'home'}>${isHrApp() ? html`<${HrHome} plant=${plant} me=${me} setTab=${setTab} />` : html`<${Home} plant=${plant} me=${me} activeUnit=${activeUnit} setTab=${setTab} go=${go} reload=${reload} myPerms=${myPerms} />`}</${Page}>
       <${Page} active=${pageTab === 'production'}><${Production} plant=${plant} me=${me} activeUnit=${activeUnit} /></${Page}>
       <${Page} active=${pageTab === 'attendance'}><${AttendanceModule} plant=${plant} me=${me} activeUnit=${activeUnit} /></${Page}>
+      <${Page} active=${pageTab === 'salary_calculator'}><${SalaryCalculator} plant=${plant} me=${me} myPerms=${myPerms} /></${Page}>
       <${Page} active=${pageTab === 'self_attendance'}><${SelfAttendancePage} plant=${plant} me=${me} reload=${reload} /></${Page}>
       <${Page} active=${pageTab === 'attendance_setup'}><${AttendanceSetupPage} plant=${plant} me=${me} reload=${reload} /></${Page}>
       <${Page} active=${pageTab === 'quality'}><${Quality} plant=${plant} me=${me} activeUnit=${activeUnit} /></${Page}>
@@ -12237,6 +12245,7 @@ const RBAC_MODULES = [
   { key:'attendance', label:'Attendance Register', group:'workforce' },
   { key:'face_attendance', label:'Face Attendance Kiosk', group:'workforce' },
   { key:'attendance_setup', label:'Attendance / Payroll Setup', group:'workforce' },
+  { key:'salary_calculator', label:'Salary Calculator (confidential)', group:'workforce' },
   { key:'quotation', label:'Quotation / Costing', group:'commercial' },
   { key:'project_costing', label:'Project Costing (expense tracker)', group:'commercial' },
   { key:'reports', label:'Reports', group:'audit' },
@@ -12271,7 +12280,9 @@ function plantRbacModules(plant) {
       ...(Array.isArray(plant?.extra_modules) ? plant.extra_modules : [])]);
     return RBAC_MODULES.filter(m => allow.has(m.key));
   }
-  return RBAC_MODULES;
+  // Per-plant module: keep it out of every other plant's access matrix.
+  const salaryOn = Array.isArray(plant?.extra_modules) && plant.extra_modules.includes('salary_calculator');
+  return salaryOn ? RBAC_MODULES : RBAC_MODULES.filter(m => m.key !== 'salary_calculator');
 }
 
 function RolesTab({ plant, me }) {
@@ -19611,7 +19622,7 @@ function HrEmployeeModal({ plant, me, employee, onClose, onSaved, onEnroll }) {
         <div style="font-size:11px;color:var(--slate-500);margin:2px 0 8px">💡 Salary &amp; designation are set separately (and privately) in <b>Attendance → Payroll</b>.</div>
         <div style="display:flex;gap:8px;margin-top:6px">
           <button class="btn ghost" style="flex:1" onClick=${onClose}>Cancel</button>
-          <button class="btn" style="flex:2" disabled=${busy} onClick=${save}>${busy ? 'Saving…' : (employee ? 'Save' : 'Save & enroll face')}</button>
+          <button class="btn" style="flex:2" disabled=${busy} onClick=${save}>${busy ? 'Saving…' : (employee || !onEnroll ? 'Save' : 'Save & enroll face')}</button>
         </div>
       </div>
     </div>
@@ -19798,6 +19809,347 @@ async function makePayslipPdf(plant, emp, calc, monthLabel) {
   doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5); doc.setTextColor.apply(doc, mute);
   doc.text('Computed from attendance on ' + new Date().toLocaleDateString('en-IN') + '. Computer-generated payslip — no signature required.', M, 285);
   return doc;
+}
+
+// =================================================================
+// SALARY CALCULATOR — HR types each employee's monthly totals (present, absent,
+// paid leave, overtime, permission) and gets the net salary + a payslip PDF.
+// Per-plant module: only plants with 'salary_calculator' in plants.extra_modules
+// (Krishnas Fittings). Salary data is confidential, so access is owner-only
+// unless a role is granted the module; the DB enforces the same rule
+// (can_use_salary_calculator).
+// =================================================================
+function canUseSalaryCalc(plant, me, myPerms, action = 'view') {
+  if (!Array.isArray(plant?.extra_modules) || !plant.extra_modules.includes('salary_calculator')) return false;
+  // Role previews carry roles but no base_role, so they are judged by that role only.
+  // No role info at all = the permissions call failed; fall back to the profile role.
+  const base = myPerms?.base_role || ((myPerms?.roles || []).length ? null : me?.role);
+  if (base === 'plant_head' || base === 'admin') return true;
+  if ((myPerms?.roles || []).some(r => r.is_builtin && (r.slug === 'plant_head' || r.slug === 'admin'))) return true;
+  return (myPerms?.permissions || []).some(p => p.module_key === 'salary_calculator'
+    && (p.action === '*' || p.action === 'edit' || p.action === action));
+}
+
+const SALARY_DEFAULTS = { day_basis: 26, shift_hours: 8, ot_multiplier: 1.5, free_permission_hours: 0 };
+
+// Pure calculation. Paid = salary − absent days − chargeable permission + overtime.
+// Paid leave and week-off/holiday days carry no deduction. Every line is rounded
+// to the rupee so the payslip always adds up exactly.
+function computeSalarySheet(row, settings, daysInMonth) {
+  const n = (v) => Number(v) || 0;
+  const s = { ...SALARY_DEFAULTS, ...(settings || {}) };
+  const salary = n(row.monthly_salary);
+  const present = n(row.present_days), absent = n(row.absent_days), leave = n(row.leave_days);
+  const otHours = n(row.ot_hours), permHours = n(row.permission_hours);
+  const basis = n(s.day_basis) || daysInMonth;            // 0 = calendar days
+  const shift = n(row.shift_hours) || n(s.shift_hours) || 8;
+  const perDay = salary / basis;
+  const perHour = perDay / shift;
+  const offDays = daysInMonth - present - absent - leave; // whatever is left = week-off / holiday
+  const chargedPerm = Math.max(0, permHours - n(s.free_permission_hours));
+  const absentCut = Math.min(Math.round(salary), Math.round(absent * perDay));   // never more than the salary
+  const permCut = Math.min(Math.round(salary) - absentCut, Math.round(chargedPerm * perHour));
+  const otPay = Math.round(otHours * perHour * n(s.ot_multiplier));
+  const earnings = [{ label: 'Monthly salary', amount: Math.round(salary) }];
+  if (otPay) earnings.push({ label: 'Overtime (' + otHours + ' hrs x ' + n(s.ot_multiplier) + ')', amount: otPay });
+  if (n(row.allowance)) earnings.push({ label: 'Allowance / bonus', amount: Math.round(n(row.allowance)) });
+  const deductions = [];
+  if (absentCut) deductions.push({ label: 'Absent (' + absent + ' days)', amount: absentCut });
+  if (permCut) deductions.push({ label: 'Permission (' + chargedPerm + ' hrs)', amount: permCut });
+  [['pf', 'PF'], ['esi', 'ESI'], ['advance', 'Advance'], ['other_deduction', 'Other deduction']].forEach(([k, label]) => {
+    if (n(row[k])) deductions.push({ label, amount: Math.round(n(row[k])) });
+  });
+  const gross = earnings.reduce((a, e) => a + e.amount, 0);
+  const totalDed = deductions.reduce((a, d) => a + d.amount, 0);
+  const net = gross - totalDed;
+  let problem = '';
+  if (!salary) problem = 'Set salary';
+  else if (present + absent + leave === 0) problem = 'Enter days';
+  else if (offDays < 0) problem = 'Days exceed ' + daysInMonth;
+  else if (net < 0) problem = 'Deductions exceed pay';
+  return { salary, present, absent, leave, offDays, otHours, permHours, chargedPerm, basis, shift, perDay, perHour, otPay, absentCut, permCut, earnings, deductions, gross, totalDed, net, daysInMonth, problem, ok: !problem };
+}
+
+// Draws one payslip on the current page of `doc`.
+function drawSalarySlip(doc, plant, emp, calc, monthLabel) {
+  const M = 14, PW = 210, teal = [13, 148, 136], ink = [30, 41, 59], mute = [100, 116, 139];
+  doc.setFillColor(...teal); doc.rect(0, 0, PW, 30, 'F');
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(16); doc.setTextColor(255, 255, 255);
+  doc.text(plant.legal_name || plant.name || 'Company', M, 14);
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
+  doc.text('Payslip for ' + monthLabel, M, 22);
+  let y = 40;
+  doc.setFontSize(9.5);
+  const kv = (x, k, v) => {
+    doc.setFont('helvetica', 'normal'); doc.setTextColor(...mute); doc.text(k, x, y);
+    doc.setFont('helvetica', 'bold'); doc.setTextColor(...ink); doc.text(String(v), x + 34, y);
+  };
+  const R = PW / 2 + 4;
+  kv(M, 'Employee', emp.full_name || '-'); kv(R, 'Employee ID', emp.employee_id || '-'); y += 6;
+  kv(M, 'Designation', emp.designation || '-'); kv(R, 'Joined', emp.date_of_joining ? emp.date_of_joining.split('-').reverse().join('-') : '-'); y += 6;
+  kv(M, 'Present days', calc.present); kv(R, 'Absent days', calc.absent); y += 6;
+  kv(M, 'Paid leave', calc.leave); kv(R, 'Week-off / holiday', calc.offDays); y += 6;
+  kv(M, 'Overtime hours', calc.otHours); kv(R, 'Permission hours', calc.permHours); y += 8;
+  const body = [];
+  for (let i = 0; i < Math.max(calc.earnings.length, calc.deductions.length); i++) {
+    const e = calc.earnings[i], d = calc.deductions[i];
+    body.push([e ? e.label : '', e ? rs(e.amount) : '', d ? d.label : '', d ? rs(d.amount) : '']);
+  }
+  doc.autoTable({
+    startY: y, body,
+    head: [['Earnings', 'Amount', 'Deductions', 'Amount']],
+    foot: [['Gross earnings', rs(calc.gross), 'Total deductions', rs(calc.totalDed)]],
+    styles: { fontSize: 9.5, cellPadding: 2.4 },
+    headStyles: { fillColor: teal, textColor: 255 },
+    footStyles: { fillColor: [241, 245, 249], textColor: ink, fontStyle: 'bold' },
+    columnStyles: { 1: { halign: 'right' }, 3: { halign: 'right' } },
+    theme: 'grid', margin: { left: M, right: M },
+  });
+  y = doc.lastAutoTable.finalY + 8;
+  doc.setFillColor(236, 253, 245); doc.setDrawColor(153, 246, 228);
+  doc.roundedRect(M, y, PW - 2 * M, 16, 2, 2, 'FD');
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(12); doc.setTextColor(13, 118, 110);
+  doc.text('NET PAY', M + 4, y + 10);
+  doc.setFontSize(14); doc.text(rs(calc.net), PW - M - 4, y + 10, { align: 'right' });
+  y += 23;
+  doc.setFont('helvetica', 'italic'); doc.setFontSize(9); doc.setTextColor(...ink);
+  doc.text('In words: ' + amountInWords(calc.net), M, y); y += 7;
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(...mute);
+  doc.text('Per day ' + rs(calc.perDay) + ' (salary / ' + calc.basis + ' days)  |  Per hour ' + rs(calc.perHour) + ' (' + calc.shift + ' hr shift)', M, y);
+  y += 28;
+  doc.setDrawColor(148, 163, 184); doc.line(M, y, M + 55, y); doc.line(PW - M - 55, y, PW - M, y);
+  doc.setFontSize(9); doc.text('Employee signature', M, y + 5); doc.text('Authorised signatory', PW - M, y + 5, { align: 'right' });
+}
+
+const SALARY_NUM_KEYS = ['monthly_salary', 'present_days', 'absent_days', 'leave_days', 'ot_hours', 'permission_hours', 'allowance', 'pf', 'esi', 'advance', 'other_deduction'];
+
+function SalaryCalculator({ plant, me, myPerms }) {
+  const canEdit = canUseSalaryCalc(plant, me, myPerms, 'edit');
+  // Default to last month for the first 10 days, when salaries are being closed.
+  const [month, setMonth] = useState(() => { const d = new Date(); if (d.getDate() <= 10) d.setDate(0); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); });
+  const [emps, setEmps] = useState([]);
+  const [rows, setRows] = useState({});           // user_id -> sheet row (inputs kept as typed)
+  const [settings, setSettings] = useState(SALARY_DEFAULTS);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+  const [search, setSearch] = useState('');
+  const [allUnits, setAllUnits] = useState(false);
+  const [detail, setDetail] = useState(null);     // user_id
+  const [adding, setAdding] = useState(false);
+  const [busy, setBusy] = useState('');
+  const [saveState, setSaveState] = useState({}); // user_id -> 'dirty' | 'saving' | 'failed'
+  const rowsRef = useRef({});
+  const chain = useRef(Promise.resolve());        // saves run one at a time, in order
+  const loadSeq = useRef(0);
+
+  const days = daysInMonthOf(month);
+  const label = monthLabelOf(month);
+  const mDate = month + '-01';
+  const putRows = (next) => { rowsRef.current = next; setRows(next); };
+
+  const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
+    setLoading(true); setErr('');
+    await chain.current;                          // let pending saves land first
+    const [y, m] = month.split('-').map(Number);
+    const back = new Date(Date.UTC(y, m - 7, 1)).toISOString().slice(0, 10);
+    const res = await Promise.all([
+      sb.from('users').select('id, full_name, phone, employee_id, designation, date_of_joining').eq('plant_id', plant.id).eq('status', 'active').order('full_name'),
+      sb.from('mcp_salary_sheets').select('*').eq('plant_id', plant.id).eq('month', mDate),
+      sb.from('mcp_salary_sheets').select('user_id, month, monthly_salary, shift_hours, pf, esi').eq('plant_id', plant.id).lt('month', mDate).gte('month', back).order('month', { ascending: false }),
+      sb.from('mcp_salary_settings').select('*').eq('plant_id', plant.id).maybeSingle(),
+      sb.from('mcp_payroll_config').select('user_id, monthly_salary').eq('plant_id', plant.id),
+    ]);
+    if (seq !== loadSeq.current) return;          // month changed while loading
+    const bad = res.find(r => r.error);
+    if (bad) { setErr('Could not load salary data: ' + bad.error.message); setLoading(false); return; }
+    const [us, cur, prev, st, cfg] = res.map(r => r.data);
+    const curBy = Object.fromEntries((cur || []).map(r => [r.user_id, r]));
+    const prevBy = {}; (prev || []).forEach(r => { if (!prevBy[r.user_id]) prevBy[r.user_id] = r; });
+    const cfgBy = Object.fromEntries((cfg || []).map(r => [r.user_id, r]));
+    const next = {};
+    for (const u of us || []) {
+      // New month: salary, shift and PF/ESI carry over; the monthly counts start empty.
+      const p = prevBy[u.id];
+      next[u.id] = curBy[u.id] || { monthly_salary: p ? p.monthly_salary : (cfgBy[u.id]?.monthly_salary || 0), shift_hours: p?.shift_hours ?? null, pf: p?.pf || 0, esi: p?.esi || 0 };
+    }
+    setEmps(us || []); putRows(next); setSettings({ ...SALARY_DEFAULTS, ...(st || {}) }); setSaveState({});
+    setLoading(false);
+  }, [plant.id, month]);
+  useEffect(() => { load(); }, [load]);
+
+  const calcOf = (uid) => { const r = rows[uid] || {}; return computeSalarySheet(r, r.finalized_at && r.rules ? r.rules : settings, days); };
+
+  const change = (uid, k, v) => {
+    if (v !== '' && Number(v) < 0) v = '0';
+    putRows({ ...rowsRef.current, [uid]: { ...rowsRef.current[uid], [k]: v } });
+    setSaveState(s => ({ ...s, [uid]: 'dirty' }));
+  };
+
+  const payloadOf = (uid, extra) => {
+    const r = rowsRef.current[uid] || {};
+    const p = { plant_id: plant.id, user_id: uid, month: mDate, shift_hours: Number(r.shift_hours) || null, updated_by: me.id, updated_at: new Date().toISOString() };
+    SALARY_NUM_KEYS.forEach(k => { p[k] = Number(r[k]) || 0; });
+    return { ...p, ...extra };
+  };
+  const upsert = (list) => {
+    const run = chain.current.then(async () => {
+      const { error } = await sb.from('mcp_salary_sheets').upsert(list, { onConflict: 'plant_id,user_id,month' });
+      if (error) throw error;
+    });
+    chain.current = run.catch(() => {});
+    return run;
+  };
+  const save = async (uid) => {
+    if (saveState[uid] !== 'dirty' && saveState[uid] !== 'failed') return true;
+    setSaveState(s => ({ ...s, [uid]: 'saving' }));
+    try {
+      await upsert([payloadOf(uid)]);
+      // Leave it 'dirty' if the user typed more while this was saving.
+      setSaveState(s => s[uid] === 'saving' ? { ...s, [uid]: undefined } : s);
+      setErr('');
+      return true;
+    } catch (e) {
+      setSaveState(s => ({ ...s, [uid]: 'failed' }));
+      setErr('Not saved: ' + e.message);
+      return false;
+    }
+  };
+
+  const saveSetting = async (k, v) => {
+    const old = settings, next = { ...settings, [k]: Number(v) };
+    setSettings(next);
+    const { error } = await sb.from('mcp_salary_settings').upsert({
+      plant_id: plant.id, day_basis: next.day_basis, shift_hours: next.shift_hours, ot_multiplier: next.ot_multiplier,
+      free_permission_hours: next.free_permission_hours, updated_at: new Date().toISOString() });
+    if (error) { setSettings(old); setErr('Rule not saved: ' + error.message); } else showToast('✓ Salary rule saved');
+  };
+
+  // Issuing a payslip locks the row with the rules used, so later changes to the
+  // settings can never alter a payslip that has already been given out.
+  const issue = async (list, how) => {
+    if (!list.length || busy) return;
+    setBusy(how + (list.length === 1 ? list[0].id : '')); setErr('');
+    try {
+      const calcs = list.map(e => [e, calcOf(e.id)]);
+      const fresh = list.filter(e => !rowsRef.current[e.id].finalized_at);
+      await ensureJsPDF();
+      if (fresh.length && canEdit) {
+        const lock = { finalized_at: new Date().toISOString(), rules: { day_basis: settings.day_basis, shift_hours: settings.shift_hours, ot_multiplier: settings.ot_multiplier, free_permission_hours: settings.free_permission_hours } };
+        await upsert(fresh.map(e => payloadOf(e.id, lock)));
+        const next = { ...rowsRef.current }; fresh.forEach(e => { next[e.id] = { ...next[e.id], ...lock }; }); putRows(next);
+        setSaveState(s => { const o = { ...s }; fresh.forEach(e => { delete o[e.id]; }); return o; });
+      }
+      const doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4' });
+      calcs.forEach(([e, c], i) => { if (i) doc.addPage(); drawSalarySlip(doc, plant, e, c, label); });
+      const one = list.length === 1 ? list[0] : null;
+      const file = (one ? 'payslip_' + (one.full_name || 'employee').trim().replace(/[^\w]+/g, '_') : 'payslips_all') + '_' + month + '.pdf';
+      if (how === 'wa' && one) await shareOrDownloadPdf(doc, file, one.phone, 'Hi ' + (one.full_name || '').split(' ')[0] + ', your payslip for ' + label + ' is attached. Net pay: ' + rs(calcs[0][1].net) + '.');
+      else doc.save(file);
+    } catch (e) { setErr('Payslip failed: ' + e.message); } finally { setBusy(''); }
+  };
+  const reopen = async (uid) => {
+    if (!confirm('Reopen this salary for editing? The payslip already given will no longer match if you change anything.')) return;
+    try {
+      const open = { finalized_at: null, rules: null };
+      await upsert([payloadOf(uid, open)]);
+      putRows({ ...rowsRef.current, [uid]: { ...rowsRef.current[uid], ...open } });
+    } catch (e) { setErr('Could not reopen: ' + e.message); }
+  };
+
+  const unitEmps = allUnits ? emps : filterUnitMembers(emps);
+  const q = search.trim().toLowerCase();
+  const list = unitEmps.filter(e => !q || (e.full_name || '').toLowerCase().includes(q) || (e.employee_id || '').toLowerCase().includes(q));
+  const ready = unitEmps.filter(e => calcOf(e.id).ok);
+  const total = ready.reduce((a, e) => a + calcOf(e.id).net, 0);
+  const inr = (v) => (v < 0 ? '−₹' : '₹') + Math.abs(Math.round(v)).toLocaleString('en-IN');
+
+  const box = 'width:100%;padding:7px 6px;border:1px solid var(--slate-300);border-radius:7px;font-size:13px;text-align:right';
+  const num = (uid, k, lbl, step) => { const r = rows[uid] || {}; return html`<input type="number" inputmode="decimal" min="0" step=${step || 'any'} aria-label=${lbl} placeholder=${k === 'shift_hours' ? settings.shift_hours : 0}
+    disabled=${!canEdit || !!r.finalized_at} value=${Number(r[k]) === 0 && r[k] !== '0' ? '' : r[k]}
+    onInput=${e => change(uid, k, e.target.value)} onBlur=${() => save(uid)} style=${box} />`; };
+  const COLS = [['present_days', 'Present', '0.5'], ['absent_days', 'Absent', '0.5'], ['leave_days', 'Paid leave', '0.5'], ['ot_hours', 'OT hrs'], ['permission_hours', 'Permission hrs']];
+  const th = 'padding:8px 6px;font-size:11px;text-align:right;white-space:nowrap';
+  const dEmp = detail && emps.find(e => e.id === detail);
+  const setSel = (k, opts) => html`<select value=${settings[k]} disabled=${!canEdit} onChange=${e => saveSetting(k, e.target.value)} style="font-size:13px">${opts.map(([v, t]) => html`<option value=${v}>${t}</option>`)}</select>`;
+
+  return html`
+    <div class="page-header"><div><h1>🧮 Salary Calculator</h1><div class="sub">Enter the month's days and hours · salary and payslip are worked out for you</div></div></div>
+    ${err && html`<div class="alert error">${err}</div>`}
+
+    <div class="card" style="padding:10px 12px;margin-bottom:10px;display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+      <div class="field" style="margin:0;flex:1;min-width:190px"><label style="font-size:11px">Month</label><${MonthField} value=${month} onChange=${setMonth} /></div>
+      <div class="field" style="margin:0;flex:1;min-width:150px"><label style="font-size:11px">Search</label><input type="text" value=${search} onInput=${e => setSearch(e.target.value)} placeholder="Name or ID" /></div>
+      ${['admin', 'plant_head', 'manager'].includes(me?.role) && html`<button class="btn small ghost" onClick=${() => setAdding(true)}>+ Add employee</button>`}
+      <button class="btn small" disabled=${!ready.length || !!busy || loading} onClick=${() => { if (confirm('Download ' + ready.length + ' payslip(s) for ' + label + '? These salaries will be locked.')) issue(ready, 'all'); }}>${busy === 'all' ? 'Preparing…' : 'All payslips (' + ready.length + ')'}</button>
+    </div>
+
+    <details class="card" style="padding:10px 12px;margin-bottom:10px">
+      <summary style="cursor:pointer;font-size:13px;font-weight:600">Salary rules: ÷ ${settings.day_basis || 'calendar'} days · ${settings.shift_hours} hr shift · OT ${settings.ot_multiplier}× · ${settings.free_permission_hours} free permission hrs</summary>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-top:10px">
+        <div class="field" style="margin:0"><label style="font-size:11px">One day's pay = salary ÷</label>${setSel('day_basis', [[26, '26 days'], [30, '30 days'], [0, 'Days in the month']])}</div>
+        <div class="field" style="margin:0"><label style="font-size:11px">Overtime rate</label>${setSel('ot_multiplier', [[1, '1× (normal rate)'], [1.5, '1.5×'], [2, '2×']])}</div>
+        <div class="field" style="margin:0"><label style="font-size:11px">Shift hours per day</label><input type="number" min="1" max="24" step="0.5" disabled=${!canEdit} value=${settings.shift_hours} onChange=${e => { const v = Number(e.target.value); if (v > 0 && v <= 24) saveSetting('shift_hours', v); else e.target.value = settings.shift_hours; }} /></div>
+        <div class="field" style="margin:0"><label style="font-size:11px">Free permission hrs / month</label><input type="number" min="0" step="0.5" disabled=${!canEdit} value=${settings.free_permission_hours} onChange=${e => { const v = Number(e.target.value); if (v >= 0) saveSetting('free_permission_hours', v); else e.target.value = settings.free_permission_hours; }} /></div>
+      </div>
+    </details>
+
+    ${loading ? html`<div class="loader"><div class="spinner"></div></div>` : html`
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;margin:0 2px 8px">
+        <div><b>${ready.length}</b> of ${unitEmps.length} calculated · Total net pay <b style="color:var(--emerald-700)">${inr(total)}</b></div>
+        ${_activeUnitId && html`<label style="display:flex;gap:6px;align-items:center;font-size:12px"><input type="checkbox" checked=${allUnits} onChange=${e => setAllUnits(e.target.checked)} style="width:auto" /> Show all units</label>`}
+      </div>
+      <div class="card" style="padding:0;overflow:auto">
+        <table style="width:100%;border-collapse:collapse;min-width:860px;font-size:13px">
+          <thead><tr style="background:var(--slate-100)">
+            <th style=${th + ';text-align:left;padding-left:12px;position:sticky;left:0;background:var(--slate-100);z-index:1'}>Employee</th><th style=${th}>Salary ₹</th>
+            ${COLS.map(c => html`<th style=${th}>${c[1]}</th>`)}
+            <th style=${th}>Week-off</th><th style=${th}>Net pay</th><th style=${th}></th>
+          </tr></thead>
+          <tbody>
+            ${list.length === 0 && html`<tr><td colspan="10" style="padding:24px;text-align:center;color:var(--slate-500)">${unitEmps.length ? 'No match.' : 'No employees yet. Use “+ Add employee”.'}</td></tr>`}
+            ${list.map(e => { const c = calcOf(e.id), r = rows[e.id] || {}, st = saveState[e.id]; return html`
+              <tr key=${e.id} style="border-top:1px solid var(--slate-100)">
+                <td style="padding:7px 12px;min-width:130px;position:sticky;left:0;background:var(--hrcard,#fff);z-index:1"><div style="font-weight:600">${e.full_name}</div>
+                  <div style="font-size:11px;color:${st === 'failed' ? 'var(--rose-600)' : 'var(--slate-500)'}">${st === 'failed' ? html`Not saved · <a href="#" onClick=${ev => { ev.preventDefault(); save(e.id); }}>retry</a>` : st ? 'Saving…' : r.finalized_at ? '🔒 Payslip issued' : (e.employee_id || '')}</div></td>
+                <td style="padding:5px;min-width:92px">${num(e.id, 'monthly_salary', 'Salary for ' + e.full_name)}</td>
+                ${COLS.map(([k, l, s]) => html`<td style="padding:5px;min-width:68px">${num(e.id, k, l + ' for ' + e.full_name, s)}</td>`)}
+                <td style="padding:5px 8px;text-align:right;color:${c.offDays < 0 ? 'var(--rose-600)' : 'var(--slate-500)'}">${c.present + c.absent + c.leave ? c.offDays : '–'}</td>
+                <td style="padding:5px 8px;text-align:right;white-space:nowrap">${c.ok ? html`<b style="color:var(--emerald-700)">${inr(c.net)}</b>` : html`<span style="font-size:11px;color:${c.problem === 'Enter days' || c.problem === 'Set salary' ? 'var(--slate-500)' : 'var(--rose-600)'}">${c.problem}</span>`}</td>
+                <td style="padding:5px 10px;text-align:right;white-space:nowrap">
+                  <button class="btn small ghost" onClick=${() => setDetail(e.id)}>Details</button>
+                  <button class="btn small" style="margin-left:5px" disabled=${!c.ok || !!busy} onClick=${() => issue([e], 'pdf')}>${busy === 'pdf' + e.id ? '…' : 'Payslip'}</button>
+                </td>
+              </tr>`; })}
+          </tbody>
+        </table>
+      </div>
+      <div style="font-size:12px;color:var(--slate-500);margin-top:8px;line-height:1.5">Week-off is whatever is left of the ${days} days in ${label} and is paid, so check it looks right. Absent days and permission beyond the free hours are deducted. Paid leave is not.</div>
+    `}
+
+    ${dEmp && (() => { const c = calcOf(dEmp.id), r = rows[dEmp.id] || {}; const line = (l, a, minus) => html`<div style="display:flex;justify-content:space-between;font-size:13px;padding:3px 0"><span>${l}</span><span>${minus ? '− ' : ''}${inr(a)}</span></div>`;
+      const close = () => { save(dEmp.id); setDetail(null); };
+      return html`<div class="modal-backdrop active" onClick=${e => { if (e.target === e.currentTarget) close(); }}>
+        <div class="modal" style="max-width:480px">
+          <div class="modal-header"><div class="modal-title">${dEmp.full_name} · ${label}</div><button class="close-btn" onClick=${close}>×</button></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+            ${[['allowance', 'Allowance / bonus ₹'], ['advance', 'Advance ₹'], ['pf', 'PF ₹'], ['esi', 'ESI ₹'], ['other_deduction', 'Other deduction ₹'], ['shift_hours', 'Shift hours (blank = ' + settings.shift_hours + ')']].map(([k, l]) => html`<div class="field" style="margin:0" key=${k}><label style="font-size:11px">${l}</label>${num(dEmp.id, k, l)}</div>`)}
+          </div>
+          <div style="background:var(--slate-50);border:1px solid var(--slate-200);border-radius:10px;padding:10px 12px;margin:14px 0">
+            ${c.earnings.map(x => line(x.label, x.amount))}
+            ${c.deductions.map(x => line(x.label, x.amount, true))}
+            <div style="display:flex;justify-content:space-between;font-weight:800;border-top:1px solid var(--slate-200);margin-top:6px;padding-top:7px"><span>Net pay</span><span>${c.ok ? inr(c.net) : c.problem}</span></div>
+            <div style="font-size:11px;color:var(--slate-500);margin-top:5px">Per day ${inr(c.perDay)} · per hour ${rs(c.perHour)}</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${r.finalized_at && canEdit && html`<button class="btn ghost" onClick=${() => reopen(dEmp.id)}>Reopen to edit</button>`}
+            <button class="btn ghost" style="flex:1" disabled=${!c.ok || !!busy} onClick=${() => issue([dEmp], 'wa')}>WhatsApp</button>
+            <button class="btn" style="flex:1" disabled=${!c.ok || !!busy} onClick=${() => issue([dEmp], 'pdf')}>Payslip PDF</button>
+          </div>
+        </div>
+      </div>`; })()}
+    ${adding && html`<${HrEmployeeModal} plant=${plant} me=${me} employee=${null} onClose=${() => setAdding(false)} onSaved=${() => { setAdding(false); setAllUnits(true); load(); }} />`}
+  `;
 }
 
 // =================================================================
