@@ -78,13 +78,13 @@ BEGIN
   END LOOP;
 END $$;
 
--- Switch the module on for Krishnas Fittings. Aborts everything unless exactly
--- one plant matches, so it can never land on another company by accident.
+-- Switch the module on for every Krishnas Fittings unit (the company runs more
+-- than one). Aborts only if NONE match, so it can never land on another company.
 DO $$
 DECLARE n int;
 BEGIN
   SELECT count(*) INTO n FROM public.plants WHERE name ~* '^\s*(sri\s+)?krishna''?s?\s+fittings?';
-  IF n <> 1 THEN RAISE EXCEPTION 'Expected exactly 1 Krishnas Fittings plant, found %', n; END IF;
+  IF n < 1 THEN RAISE EXCEPTION 'No Krishnas Fittings plant found'; END IF;
   UPDATE public.plants
      SET extra_modules = array_append(coalesce(extra_modules, '{}'), 'salary_calculator')
    WHERE name ~* '^\s*(sri\s+)?krishna''?s?\s+fittings?'
