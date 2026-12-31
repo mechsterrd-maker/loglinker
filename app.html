@@ -2765,6 +2765,23 @@ function dashHiddenKeys(plant) {
   return /marvel/i.test(plant?.name || '') ? MMPL_HIDDEN_MOD_KEYS : null;
 }
 
+// Per-plant custom home layout (plants.home_layout jsonb): which tiles are
+// pinned to a top row (ordered) and which are hidden from the home launcher.
+// Hidden tiles stay reachable from the ☰ menu / sidebar — this reshapes the
+// home dashboard only. Edited in-app via the Arrange mode (home_arrange module).
+function homeLayout(plant) {
+  const L = plant && plant.home_layout;
+  return {
+    pinned: Array.isArray(L && L.pinned) ? L.pinned.slice() : [],
+    hidden: Array.isArray(L && L.hidden) ? L.hidden.slice() : [],
+  };
+}
+// The Arrange-home control is gated per plant via plants.extra_modules, the
+// same opt-in mechanism as the Salary Calculator. Switched on for Krishnas.
+function isHomeArrangeOn(plant) {
+  return Array.isArray(plant && plant.extra_modules) && plant.extra_modules.includes('home_arrange');
+}
+
 // Opt-in modules. Unlike core modules, these are NOT auto-surfaced to legacy
 // plants (enabled_tabs = NULL). They appear ONLY when a plant explicitly lists
 // them in enabled_tabs — e.g. Starter Pack plants. This stops a newly added
@@ -6150,6 +6167,10 @@ const LAUNCHER_SUBMENUS = {
 
 function ModuleLauncher({ plant, me, myPerms, go, setTab, inline, onPicked }) {
   const [subFor, setSubFor] = useState(null);
+  const [arranging, setArranging] = useState(false);
+  const [lay, setLay] = useState(() => homeLayout(plant));
+  const [savingLay, setSavingLay] = useState(false);
+  const [dragKey, setDragKey] = useState(null);
   const fab = isFab(plant);
   const _hg = moduleAccessGuard(myPerms);
   const _hidden = dashHiddenKeys(plant);
@@ -6161,7 +6182,7 @@ function ModuleLauncher({ plant, me, myPerms, go, setTab, inline, onPicked }) {
   const openTile = (key) => { if (LAUNCHER_SUBMENUS[key]) setSubFor({ key, ...LAUNCHER_SUBMENUS[key] }); else nav(key); };
 
   // Frequent / core modules first, then the long tail grouped as in the matrix.
-  const freq = [
+  const freqDefs = [
     { key: 'stocks',            label: 'Stock',        icon: '📦' },
     { key: 'sales_docs',        label: 'DC / Challan', icon: '📄' },
     { key: 'subcontract_plans', label: 'Job Work',     icon: '🔧' },
@@ -6174,32 +6195,117 @@ function ModuleLauncher({ plant, me, myPerms, go, setTab, inline, onPicked }) {
     { key: 'movements',         label: 'Transport',    icon: '🚚' },
     { key: 'masters',           label: 'Masters',      icon: '🗂' },
     { key: 'reports',           label: 'Reports',      icon: '📊' },
-  ].filter(t => canSee(t.key));
-
-  const surfaced = new Set(freq.map(f => f.key));
-  const moreGroups = visibleMoreGroups(plant, myPerms)
+  ];
+  const rbacOk = (k) => !_hg.enforce || !RBAC_MODULE_KEYS.has(k) || _hg.canView(k);
+  const freqAvail = freqDefs.filter(t => rbacOk(t.key) && (!_hidden || !_hidden.has(t.key)));
+  const surfaced = new Set(freqAvail.map(f => f.key));
+  const moreAvail = visibleMoreGroups(plant, myPerms)
     .map(g => ({ ...g, items: g.items.filter(it => !surfaced.has(it.key) && (!_hidden || !_hidden.has(it.key))) }))
     .filter(g => g.items.length > 0);
 
-  const sections = [
-    { title: 'Frequent', tiles: freq },
-    ...moreGroups.map(g => ({ title: g.title, tiles: g.items.map(it => ({ key: it.key, label: it.label, icon: it.icon })) })),
-  ];
+  // ---- Custom home layout: pin to a top row, hide from the home launcher. -----
+  // Hidden tiles still live in the ☰ menu — this only reshapes the home.
+  const canArrange = isHomeArrangeOn(plant) && (
+    (myPerms && (myPerms.base_role === 'plant_head' || myPerms.base_role === 'admin')) ||
+    (myPerms && (myPerms.roles || []).some(r => r.is_builtin && (r.slug === 'plant_head' || r.slug === 'admin'))) ||
+    isFounder(me)
+  );
+  const tileIndex = {};
+  freqAvail.forEach(t => { tileIndex[t.key] = t; });
+  moreAvail.forEach(g => g.items.forEach(it => { tileIndex[it.key] = { key: it.key, label: it.label, icon: it.icon }; }));
+
+  const hiddenSet = new Set(lay.hidden.filter(k => tileIndex[k]));
+  const show = (k) => arranging || !hiddenSet.has(k);    // arrange mode shows all (dimmed)
+  const pinnedKeys = lay.pinned.filter(k => tileIndex[k] && show(k));
+  const pinnedSet = new Set(pinnedKeys);
+
+  const sections = [];
+  if (pinnedKeys.length) sections.push({ key: 'pinned', title: '⭐ Pinned', tiles: pinnedKeys.map(k => tileIndex[k]), pinned: true });
+  const freqTiles = freqAvail.filter(t => !pinnedSet.has(t.key) && show(t.key));
+  if (freqTiles.length) sections.push({ key: 'frequent', title: 'Frequent', tiles: freqTiles });
+  moreAvail.forEach(g => {
+    const tiles = g.items.filter(it => !pinnedSet.has(it.key) && show(it.key)).map(it => ({ key: it.key, label: it.label, icon: it.icon }));
+    if (tiles.length) sections.push({ key: g.title, title: g.title, tiles });
+  });
+
+  const togglePin = (k) => setLay(L => {
+    const has = L.pinned.includes(k);
+    return { pinned: has ? L.pinned.filter(x => x !== k) : [...L.pinned, k],
+             hidden: has ? L.hidden : L.hidden.filter(x => x !== k) };   // pinning un-hides
+  });
+  const toggleHide = (k) => setLay(L => {
+    const has = L.hidden.includes(k);
+    return { hidden: has ? L.hidden.filter(x => x !== k) : [...L.hidden, k],
+             pinned: has ? L.pinned : L.pinned.filter(x => x !== k) };   // hiding un-pins
+  });
+  const reorderPinned = (targetKey) => setLay(L => {
+    if (!dragKey || dragKey === targetKey) return L;
+    const arr = L.pinned.slice();
+    const from = arr.indexOf(dragKey), to = arr.indexOf(targetKey);
+    if (from < 0 || to < 0) return L;
+    arr.splice(from, 1); arr.splice(to, 0, dragKey);
+    return { ...L, pinned: arr };
+  });
+  const saveLayout = async () => {
+    setSavingLay(true);
+    const clean = { pinned: lay.pinned.filter(k => tileIndex[k]), hidden: lay.hidden.filter(k => tileIndex[k]) };
+    const { error } = await sb.from('plants').update({ home_layout: clean }).eq('id', plant.id);
+    setSavingLay(false);
+    if (error) { alert('Could not save layout: ' + (error.message || error)); return; }
+    if (plant) plant.home_layout = clean;         // keep prop in sync for other surfaces
+    setLay(clean); setArranging(false);
+  };
+  const cancelLayout = () => { setLay(homeLayout(plant)); setDragKey(null); setArranging(false); };
 
   return html`
     <div>
+      ${canArrange && html`
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+          ${!arranging
+            ? html`<button class="btn ghost" style="margin-left:auto" onClick=${() => setArranging(true)}>⚙️ Arrange home</button>`
+            : html`
+              <span style="font-size:12px;color:var(--slate-500);flex:1;min-width:140px">📌 pin to top · 👁 hide · drag pinned tiles to reorder</span>
+              <button class="btn ghost" onClick=${cancelLayout} disabled=${savingLay}>Cancel</button>
+              <button class="btn" onClick=${saveLayout} disabled=${savingLay}>${savingLay ? 'Saving…' : 'Save layout'}</button>`}
+        </div>`}
       ${sections.map((sec, si) => html`
-        <div key=${sec.title} style=${'margin-bottom:' + (si === sections.length - 1 ? '0' : '16px')}>
+        <div key=${sec.key} style=${'margin-bottom:' + (si === sections.length - 1 ? '0' : '16px')}>
           <div class="mod-sec-title">${sec.title}</div>
           <div class="mod-grid">
-            ${sec.tiles.map(t => html`
-              <button key=${t.key} class="mod-tile" onClick=${() => openTile(t.key)}>
-                <span class="mod-ico">${t.icon}</span>
-                <span style="min-width:0">
-                  <span class="mod-name">${t.label}</span>
-                  ${LAUNCHER_SUBMENUS[t.key] ? html`<span class="mod-hint" style="display:block">${LAUNCHER_SUBMENUS[t.key].subs.length} shortcuts ▸</span>` : ''}
-                </span>
-              </button>`)}
+            ${sec.tiles.map(t => {
+              const isPinned = pinnedSet.has(t.key);
+              const isHidden = hiddenSet.has(t.key);
+              const dnd = arranging && sec.pinned;
+              if (!arranging) return html`
+                <button key=${t.key} class="mod-tile" onClick=${() => openTile(t.key)}>
+                  <span class="mod-ico">${t.icon}</span>
+                  <span style="min-width:0">
+                    <span class="mod-name">${t.label}</span>
+                    ${LAUNCHER_SUBMENUS[t.key] ? html`<span class="mod-hint" style="display:block">${LAUNCHER_SUBMENUS[t.key].subs.length} shortcuts ▸</span>` : ''}
+                  </span>
+                </button>`;
+              return html`
+                <div key=${t.key} class="mod-tile" draggable=${dnd}
+                     onDragStart=${dnd ? (() => setDragKey(t.key)) : null}
+                     onDragOver=${dnd ? (e => e.preventDefault()) : null}
+                     onDrop=${dnd ? (e => { e.preventDefault(); reorderPinned(t.key); setDragKey(null); }) : null}
+                     style=${'position:relative;cursor:' + (dnd ? 'grab' : 'default') + ';' + (isHidden ? 'opacity:.45;' : '')}>
+                  ${dnd ? html`<span style="color:var(--slate-400);font-size:14px">⠿</span>` : ''}
+                  <span class="mod-ico">${t.icon}</span>
+                  <span style="min-width:0">
+                    <span class="mod-name">${t.label}</span>
+                    ${isHidden ? html`<span class="mod-hint" style="display:block;color:var(--slate-400)">hidden</span>` : ''}
+                  </span>
+                  <span style="margin-left:auto;display:flex;gap:4px">
+                    <button type="button" title=${isPinned ? 'Unpin' : 'Pin to top'}
+                      onClick=${e => { e.stopPropagation(); togglePin(t.key); }}
+                      style=${'border:1px solid var(--slate-200);background:' + (isPinned ? 'var(--teal-50)' : '#fff') + ';border-radius:7px;padding:3px 6px;cursor:pointer;font-size:13px'}>📌</button>
+                    <button type="button" title=${isHidden ? 'Show' : 'Hide'}
+                      onClick=${e => { e.stopPropagation(); toggleHide(t.key); }}
+                      style="border:1px solid var(--slate-200);background:#fff;border-radius:7px;padding:3px 6px;cursor:pointer;font-size:13px">${isHidden ? '🙈' : '👁'}</button>
+                  </span>
+                </div>`;
+            })}
           </div>
         </div>`)}
 
